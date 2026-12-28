@@ -4,56 +4,113 @@ import re
 import json
 import requests
 from pathlib import Path
-from playwright.sync_api import sync_playwright
+from datetime import datetime, timezone
 
-# ====================================
-# 1. 基本設定
-# ====================================
+from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
 
-EVENT_URL = os.environ["EVENT_URL"]
-SESSION_KEYWORD = os.environ["SESSION_KEYWORD"].strip()
 
-LINE_TOKEN = os.environ["LINE_CHANNEL_ACCESS_TOKEN"]
-LINE_USER_ID = os.environ["LINE_USER_ID"]
+# ==================================================
+# 1. 活動設定：只監控高雄場
+# ==================================================
 
-STATE_FILE = Path("state.json")
+EVENT_NAME = "上山 - 如夢石 發片專場"
 
-# Ticket Plus 票況關鍵字
-SOLD_WORDS = [
-    "銷售一空",
-    "已售完",
-    "售完",
-    "完售",
-    "暫無票券",
-    "已額滿"
+EVENT_URL = (
+    "https://ticketplus.com.tw/activity/"
+    "93f0294bb30cb257a989740daa6be6b0"
+)
+
+SESSION_DATE = "2027/01/30"
+SESSION_TIME = "19:00"
+
+# 以場地名稱辨識高雄場
+VENUE_KEYWORDS = [
+    "後台 Backstage Live",
+    "Backstage Live",
+    "後台",
 ]
 
-NOT_OPEN_WORDS = [
-    "尚未開賣",
-    "未開賣",
-    "即將開賣",
-    "尚未開放"
+# 判斷售票狀態的文字
+SOLD_OUT_WORDS = [
+    "已售完",
+    "售完",
+    "票券售完",
+    "完售",
+    "無票",
 ]
 
 AVAILABLE_WORDS = [
-    "立即購買",
     "立即購票",
-    "立即購",
-    "尚有票",
-    "選購"
+    "立即訂購",
+    "選擇票種",
+    "我要購票",
+    "購票",
 ]
 
-# ====================================
-# 2. LINE 通知
-# ====================================
+STATE_FILE = Path("state.json")
+DEBUG_TEXT = Path("debug.txt")
+DEBUG_IMAGE = Path("debug.png")
 
-def send_line(message):
+
+# ==================================================
+# 2. LINE 設定
+# ==================================================
+
+LINE_CHANNEL_ACCESS_TOKEN = os.getenv(
+    "LINE_CHANNEL_ACCESS_TOKEN", ""
+)
+
+LINE_USER_ID = os.getenv("LINE_USER_ID", "")
+
+
+# ==================================================
+# 3. 輔助功能
+# ==================================================
+
+def log(message):
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{now}] {message}")
+
+
+def save_debug_text(content):
+    DEBUG_TEXT.write_text(content, encoding="utf-8")
+
+
+def load_state():
+    if not STATE_FILE.exists():
+        return {"available": None}
+
+    try:
+        return json.loads(
+            STATE_FILE.read_text(encoding="utf-8")
+        )
+    except Exception:
+        return {"available": None}
+
+
+def save_state(state):
+    STATE_FILE.write_text(
+        json.dumps(state, ensure_ascii=False, indent=2),
+        encoding="utf-8"
+    )
+
+
+# ==================================================
+# 4. LINE 推播
+# ==================================================
+
+def send_line_message(message):
+    if not LINE_CHANNEL_ACCESS_TOKEN or not LINE_USER_ID:
+        log("LINE 設定不完整，無法推播。")
+        return False
 
     url = "https://api.line.me/v2/bot/message/push"
 
     headers = {
+        "Authorization": (
+            f"Bearer {LINE_CHANNEL_ACCESS_TOKEN}"
+        ),
         "Content-Type": "application/json",
-        "Authorization": f"Bearer {LINE_TOKEN}"
     }
 
     payload = {
@@ -66,60 +123,154 @@ def send_line(message):
         ]
     }
 
-    response = requests.post(
-        url,
-        headers=headers,
-        json=payload,
-        timeout=20
-    )
-
-    response.raise_for_status()
-
-    print("LINE 通知成功")
-
-
-# ====================================
-# 3. 讀取上次票況
-# ====================================
-
-def read_state():
-
-    if not STATE_FILE.exists():
-        return "unknown"
-
     try:
-        data = json.loads(
-            STATE_FILE.read_text(encoding="utf-8")
+        response = requests.post(
+            url,
+            headers=headers,
+            json=payload,
+            timeout=20
         )
 
-        return data.get("status", "unknown")
+        if response.status_code == 200:
+            log("LINE 通知成功。")
+            return True
 
-    except Exception:
-        return "unknown"
+        log(
+            "LINE 通知失敗："
+            f"{response.status_code} {response.text}"
+        )
+        return False
+
+    except requests.RequestException as error:
+        log(f"LINE 連線錯誤：{error}")
+        return False
 
 
-# ====================================
-# 4. 儲存票況
-# ====================================
+# ==================================================
+# 5. 尋找指定高雄場次
+# ==================================================
 
-def save_state(status):
+def find_session_block(page):
+    """
+    尋找同一個 HTML 區塊內同時包含：
+    1. 指定日期
+    2. 指定時間
+    3. 指定場地
 
-    data = {
-        "status": status,
-        "session": SESSION_KEYWORD
-    }
+    避免把其他場次誤認成高雄場。
+    """
 
-    STATE_FILE.write_text(
-        json.dumps(data, ensure_ascii=False, indent=2),
-        encoding="utf-8"
+    result = page.evaluate(
+        """
+        ({date, time, venues}) => {
+            const normalize = (s) =>
+                (s || "").replace(/\\\\s+/g, " ").trim();
+
+            const dateVariants = [
+                date,
+                date.replaceAll("/", "-"),
+                date.replaceAll("/", "."),
+                "1/30",
+                "01/30"
+            ];
+
+            const elements = Array.from(
+                document.querySelectorAll("body *")
+            );
+
+            const candidates = [];
+
+            for (const el of elements) {
+                const text = normalize(el.innerText);
+
+                if (!text) continue;
+
+                if (text.length > 2500) continue;
+
+                const hasDate = dateVariants.some(
+                    d => text.includes(d)
+                );
+
+                const hasTime = text.includes(time);
+
+                const hasVenue = venues.some(
+                    v => text.toLowerCase().includes(v.toLowerCase())
+                );
+
+                if (hasDate && hasTime && hasVenue) {
+                    candidates.push({
+                        text: text,
+                        length: text.length,
+                        tag: el.tagName,
+                        className:
+                            typeof el.className === "string"
+                            ? el.className
+                            : ""
+                    });
+                }
+            }
+
+            candidates.sort(
+                (a, b) => a.length - b.length
+            );
+
+            if (candidates.length === 0) {
+                return {
+                    found: false,
+                    text: "",
+                    candidates: []
+                };
+            }
+
+            return {
+                found: true,
+                text: candidates[0].text,
+                tag: candidates[0].tag,
+                className: candidates[0].className,
+                candidates: candidates.slice(0, 5)
+            };
+        }
+        """,
+        {
+            "date": SESSION_DATE,
+            "time": SESSION_TIME,
+            "venues": VENUE_KEYWORDS,
+        }
     )
 
+    return result
 
-# ====================================
-# 5. Ticket Plus 網頁監控
-# ====================================
 
-def get_ticket_status():
+# ==================================================
+# 6. 判斷場次是否有票
+# ==================================================
+
+def check_ticket_status(block_text):
+    text = block_text.replace(" ", "")
+
+    # 售完優先判斷，避免把其他文字誤認成有票
+    for word in SOLD_OUT_WORDS:
+        if word.replace(" ", "") in text:
+            return "sold_out"
+
+    for word in AVAILABLE_WORDS:
+        if word.replace(" ", "") in text:
+            return "available"
+
+    return "unknown"
+
+
+# ==================================================
+# 7. 主監控流程
+# ==================================================
+
+def main():
+
+    log("開始監控 Ticket Plus 活動。")
+    log(f"活動：{EVENT_NAME}")
+    log(f"指定日期：{SESSION_DATE}")
+    log(f"指定時間：{SESSION_TIME}")
+    log(f"指定場地：{VENUE_KEYWORDS}")
 
     with sync_playwright() as p:
 
@@ -128,176 +279,137 @@ def get_ticket_status():
         )
 
         page = browser.new_page(
+            viewport={
+                "width": 1440,
+                "height": 1000
+            },
             locale="zh-TW"
         )
 
         try:
-
             page.goto(
                 EVENT_URL,
                 wait_until="domcontentloaded",
                 timeout=60000
             )
 
-            # 等待動態內容載入
-            page.wait_for_timeout(8000)
-
-            # Ticket Plus 場次列表
-            selectors = [
-                "#buyTicket .sesstion-item .row",
-                "#buyTicket .session-item .row",
-                "#buyTicket .row"
-            ]
-
-            rows = []
-
-            for selector in selectors:
-
-                locator = page.locator(selector)
-
-                if locator.count() > 0:
-
-                    rows = locator.all()
-                    break
-
-            if not rows:
-
-                print("找不到場次列表")
-                print(page.locator("body").inner_text()[:3000])
-
-                raise RuntimeError(
-                    "Ticket Plus 場次結構無法辨識"
+            try:
+                page.wait_for_load_state(
+                    "networkidle",
+                    timeout=15000
                 )
+            except PlaywrightTimeoutError:
+                log("網頁仍有背景連線，繼續檢查。")
 
-            matched_rows = []
+            page.wait_for_timeout(5000)
 
-            for row in rows:
+            # 保存網頁截圖及文字，供第一次測試使用
+            page.screenshot(
+                path=str(DEBUG_IMAGE),
+                full_page=True
+            )
 
-                try:
-                    text = row.inner_text(timeout=3000)
-                    text = re.sub(r"\s+", " ", text).strip()
+            page_text = page.locator("body").inner_text()
 
-                    if SESSION_KEYWORD.lower() in text.lower():
-                        matched_rows.append(text)
+            save_debug_text(
+                "活動網址：\n"
+                + EVENT_URL
+                + "\n\n完整網頁文字：\n"
+                + page_text
+            )
 
-                except Exception:
-                    continue
+            log("已取得網頁內容。")
 
-            if not matched_rows:
+            session = find_session_block(page)
 
-                print("找不到指定場次：", SESSION_KEYWORD)
+            if not session["found"]:
+                log("找不到同時符合日期、時間及場地的場次區塊。")
+                log("本次狀態：unknown，不發送有票通知。")
 
-                print("目前偵測到的場次：")
-
-                for row in rows[:30]:
-
-                    try:
-                        print(
-                            row.inner_text(timeout=2000)
+                with open(DEBUG_TEXT, "a", encoding="utf-8") as f:
+                    f.write(
+                        "\n\n未找到指定場次。\n"
+                        + json.dumps(
+                            session,
+                            ensure_ascii=False,
+                            indent=2
                         )
-                    except Exception:
-                        pass
+                    )
 
-                raise RuntimeError(
-                    "指定場次不存在或頁面結構已變更"
+                browser.close()
+                return
+
+            block_text = session["text"]
+
+            log("已找到指定場次區塊。")
+            log(f"場次內容：{block_text}")
+
+            status = check_ticket_status(block_text)
+
+            log(f"目前售票狀態：{status}")
+
+            state = load_state()
+            previous_status = state.get("available")
+
+            if status == "available":
+
+                if previous_status is not True:
+
+                    message = (
+                        "🎫 Ticket Plus 釋票提醒！\n\n"
+                        f"活動：{EVENT_NAME}\n"
+                        f"場次：高雄場\n"
+                        f"日期：{SESSION_DATE}\n"
+                        f"時間：{SESSION_TIME}\n"
+                        "場地：後台 Backstage Live\n\n"
+                        "活動頁面顯示購票相關文字，"
+                        "請立即前往確認票況：\n"
+                        f"{EVENT_URL}"
+                    )
+
+                    success = send_line_message(message)
+
+                    if success:
+                        state["available"] = True
+                        state["last_notification"] = (
+                            datetime.now(timezone.utc).isoformat()
+                        )
+                        save_state(state)
+
+                else:
+                    log("高雄場仍顯示可購票，已通知過，不重複推播。")
+
+            elif status == "sold_out":
+
+                state["available"] = False
+                state["last_checked"] = (
+                    datetime.now(timezone.utc).isoformat()
                 )
 
-            if len(matched_rows) > 1:
+                save_state(state)
 
-                raise RuntimeError(
-                    "指定場次關鍵字匹配到多個場次，請使用更精確的日期或時間"
+                log("目前顯示售完。")
+
+            else:
+                log("無法從場次區塊確認售票狀態，不推播。")
+
+        except Exception as error:
+
+            log(f"監控發生錯誤：{error}")
+
+            try:
+                page.screenshot(
+                    path=str(DEBUG_IMAGE),
+                    full_page=True
                 )
+            except Exception:
+                pass
 
-            session_text = matched_rows[0]
-
-            print("指定場次：", session_text)
-
-            # 優先排除尚未開賣
-            if any(
-                word in session_text
-                for word in NOT_OPEN_WORDS
-            ):
-
-                return "not_open", session_text
-
-            # 判斷售完
-            if any(
-                word in session_text
-                for word in SOLD_WORDS
-            ):
-
-                return "sold", session_text
-
-            # 判斷有票候選訊號
-            if any(
-                word in session_text
-                for word in AVAILABLE_WORDS
-            ):
-
-                return "available", session_text
-
-            # 不確定就不通知
-            return "unknown", session_text
+            raise
 
         finally:
-
             browser.close()
 
 
-# ====================================
-# 6. 主程式
-# ====================================
-
-def main():
-
-    print("開始監控 Ticket Plus")
-
-    old_status = read_state()
-
-    new_status, session_text = get_ticket_status()
-
-    print("前次狀態：", old_status)
-    print("最新狀態：", new_status)
-
-    # 不確定時保留原本紀錄
-    if new_status == "unknown":
-
-        print("無法確認票況，不發送通知")
-        return
-
-    # 有票時通知
-    if (
-        new_status == "available"
-        and old_status != "available"
-    ):
-
-        message = (
-            "🎫 Ticket Plus 釋票通知！\n\n"
-            "偵測到指定場次出現可購票訊號。\n\n"
-            f"活動場次：{SESSION_KEYWORD}\n\n"
-            f"票況：{session_text[:700]}\n\n"
-            f"官方購票網址：\n{EVENT_URL}\n\n"
-            "請立即前往官網確認實際票況！"
-        )
-
-        send_line(message)
-
-    elif (
-        new_status == "sold"
-        and old_status == "available"
-    ):
-
-        print("場次已再次售完")
-
-    elif new_status == "not_open":
-
-        print("場次尚未開賣")
-
-    save_state(new_status)
-
-    print("監控完成")
-
-
 if __name__ == "__main__":
-
     main()
