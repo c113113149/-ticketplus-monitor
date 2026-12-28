@@ -1,5 +1,6 @@
 
 {
-  "status": "unknown",
-  "session": ""
+  "available": null,
+  "last_notification": null,
+  "last_checked": null
 }
