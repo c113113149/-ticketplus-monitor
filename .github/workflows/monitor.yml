@@ -1,0 +1,55 @@
+
+name: Ticket Plus Monitor
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+      timezone: "Asia/Taipei"
+
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ticketplus-monitor
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          python -m playwright install --with-deps chromium
+
+      - name: Run ticket monitor
+        env:
+          EVENT_URL: ${{ secrets.EVENT_URL }}
+          SESSION_KEYWORD: ${{ secrets.SESSION_KEYWORD }}
+          LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
+        run: python monitor.py
+
+      - name: Save monitoring state
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add state.json
+
+          if ! git diff --cached --quiet; then
+            git commit -m "Update ticket monitoring state"
+            git push
+          fi
